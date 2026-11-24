@@ -25,7 +25,7 @@ jobs:
           # Update these two alongside coach.py when LTHR changes
           # (see the Coaching Reference constants checklist)
           LTHR_BIKE: "165"
-          LTHR_RUN: "175"
+          LTHR_RUN: "172"
           WPRIME_J: "20000"
         run: |
           python3 metrics.py ${{ inputs.dry_run && '--dry-run' || '' }}

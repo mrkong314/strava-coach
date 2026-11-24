@@ -22,7 +22,7 @@ The env values below are fallbacks only, used if that block is absent.
 
 Environment:
   INTERVALS_ATHLETE_ID, INTERVALS_API_KEY, CRAFT_API_BASE  (as coach.py)
-  LTHR_BIKE (default 165), LTHR_RUN (default 175)  - fallbacks only
+  LTHR_BIKE (default 165), LTHR_RUN (default 172)  - fallbacks only
   WPRIME_J (default 20000) - fallback W' estimate for W'bal
   METRICS_MAX_NEW (default 60) - new activities processed per run; the
     90-day backfill completes over the first few cron cycles
@@ -44,7 +44,7 @@ INTERVALS_API_KEY    = os.environ["INTERVALS_API_KEY"]
 CRAFT_API_BASE       = os.environ["CRAFT_API_BASE"].rstrip("/")
 
 LTHR_BIKE = int(os.environ.get("LTHR_BIKE", "165"))
-LTHR_RUN  = int(os.environ.get("LTHR_RUN", "175"))
+LTHR_RUN  = int(os.environ.get("LTHR_RUN", "172"))
 WPRIME_J  = int(os.environ.get("WPRIME_J", "20000"))
 MAX_NEW   = int(os.environ.get("METRICS_MAX_NEW", "60"))
 
