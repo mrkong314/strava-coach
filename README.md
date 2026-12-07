@@ -13,7 +13,7 @@ Claude skills, which read the Training Log through the `log_index` block.
 | Script | Workflow | Trigger | Writes |
 | --- | --- | --- | --- |
 | `coach.py --mode sync` | Sync Training Data | `workflow_dispatch`, hit by cron-job.org (15 min) | `detail_activity`, `detail_wellness`, `detail_laps` |
-| `coach.py --mode rollup` | Weekly Rollup | cron 20:00 UTC Sunday (Monday morning Melbourne) and manual | `weekly`, `events` |
+| `coach.py --mode rollup` | Weekly Rollup | cron 20:00 UTC Sunday (Monday morning Melbourne) and manual (`week_start`, `weeks` inputs for a backfill) | `weekly`, `events` |
 | `metrics.py` | Stream metrics | `workflow_dispatch`, hit by cron-job.org | `detail_metrics` |
 | `hevy_sync.py --mode pull` | Hevy Sync | `workflow_dispatch`, hit by cron-job.org (15 min) | `detail_gym` |
 | `hevy_sync.py --mode push` | Hevy Sync | manual, once per block | Hevy routines |
@@ -64,7 +64,7 @@ across as many fenced-JSON sub-blocks as needed. Every managed block carries
 | `detail_laps` | 90 days, fetched once per activity | lap rows tagged `aid` and `n`, for runs/rides/swims of 20 min or more |
 | `detail_metrics` | 90 days, computed once per activity | stream metrics (see below) |
 | `detail_gym` | all history, merged each pull | Hevy workouts (see Hevy section) |
-| `weekly` | append-only, one item per completed week | per-sport sessions, minutes, load, km, avg HR, pace |
+| `weekly` | one item per completed week; gaps filled by the next rollup or sync | per-sport sessions, minutes, load, km, avg HR, pace |
 | `events` | append-only | races, FTP tests, 40 km+ runs, 200 km+ rides, 4 km+ swims |
 | `records` | seeded once from `history_seed.json` | PB and FTP progression |
 | `athlete_constants` | maintained by Claude in chat | LTHR, fallback FTP, W' read by `metrics.py` |
@@ -75,6 +75,16 @@ On first run, if the document has no managed blocks, `sync` seeds `events`
 and `records` from `history_seed.json`. Activities the Intervals.icu API
 returns as stubs (id and start time only, typically Strava-sourced indoor
 rides) are dropped everywhere.
+
+### Weekly rollup gaps
+GitHub switches a scheduled workflow off after a quiet spell, which left
+`weekly` seven weeks short in late 2026. The rollup now writes every
+complete week missing since the last stored one, not just the week gone,
+and the sync runs the same gap check after each write, so the section heals
+itself within 15 minutes of a gap appearing. A week already present is
+replaced rather than appended, so re-running a week is safe. For a manual
+range, run the Weekly Rollup workflow with `week_start` (a Monday) and
+`weeks`.
 
 ### Write safety
 Sections are rewritten post-then-delete: the new part-blocks are posted

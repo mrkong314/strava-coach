@@ -9,7 +9,13 @@ Modes:
            Run every 15 min. On first run, if the Training Log has no managed
            blocks, it seeds Events and Records from history_seed.json.
   rollup   Append last week's summary, plus any new events detected that week.
-           Run weekly on Monday.
+           Run weekly on Monday. By default it writes every complete week
+           missing since the last stored one, so a gap heals itself.
+           --week-start YYYY-MM-DD (a Monday) rolls up that week instead,
+           and --weeks N rolls up N consecutive weeks from it. A week already
+           in the section is replaced, so re-running a week is safe.
+           The sync also fills any weekly gap it finds, so the rollup stays
+           complete even if this workflow is disabled.
 
 Craft caps a single block at 10,000 characters, so each logical section is
 stored across as many sub-blocks as needed. Every managed block is a fenced
@@ -640,6 +646,16 @@ def run_sync():
           f"laps for {len({r['aid'] for r in laps_out})} activities "
           f"({fetched} newly fetched).")
 
+    # Keep the weekly rollup complete even if the Weekly Rollup workflow is
+    # disabled (GitHub switches scheduled workflows off after a quiet spell).
+    # The weekly and events blocks were not touched above, so their ids in
+    # `blocks` are still current.
+    gaps = missing_week_starts(read_section("weekly", blocks), today)
+    if gaps:
+        print(f"weekly: {len(gaps)} missing week(s) from {gaps[0]}; "
+              f"rolling up.")
+        rollup_weeks(doc_id, blocks, gaps, today)
+
     refresh_index(doc_id)
 
 
@@ -691,19 +707,10 @@ def _detect_events(activities):
     return found
 
 
-def run_rollup():
-    doc_id = craft_document_id()
-    blocks = []
-    _walk(craft_get_blocks(doc_id), blocks)
-
-    if ensure_structure(doc_id, blocks):
-        blocks = []
-        _walk(craft_get_blocks(doc_id), blocks)
-
-    today = today_mel()
-    week_end = today - dt.timedelta(days=1)            # Sunday just gone
-    week_start = week_end - dt.timedelta(days=6)       # the Monday
-
+def _week_summary(week_start):
+    """Build one weekly item for the Monday-to-Sunday week starting on
+    week_start. Returns (entry, activities)."""
+    week_end = week_start + dt.timedelta(days=6)
     acts = [trim_activity(a) for a in fetch_activities(week_start, week_end)
             if is_data_activity(a)]
     wel = [trim_wellness(w) for w in fetch_wellness(week_start, week_end)]
@@ -747,22 +754,88 @@ def run_rollup():
         "by_sport": sports,
         "events_this_week": [e["name"] for e in _detect_events(acts)],
     }
+    return week_entry, acts
 
+
+def missing_week_starts(weekly, today):
+    """Mondays of every complete week not yet in the weekly section, from
+    the week after the last stored one up to the week just gone. An empty
+    section yields just the week just gone."""
+    last_monday = today - dt.timedelta(days=today.weekday() + 7)
+    stored = {w.get("week_start") for w in weekly}
+    if not stored:
+        return [last_monday]
+    ws = dt.date.fromisoformat(max(stored)) + dt.timedelta(days=7)
+    out = []
+    while ws <= last_monday:
+        if ws.isoformat() not in stored:
+            out.append(ws)
+        ws += dt.timedelta(days=7)
+    return out
+
+
+def rollup_weeks(doc_id, blocks, week_starts, today):
+    """Roll up the given Mondays' weeks. Only complete weeks are written. A
+    week already present is replaced, so the section never holds a week
+    twice. Writes weekly (and events, if new) once. Returns weeks written."""
     weekly = read_section("weekly", blocks)
-    weekly.append(week_entry)
-    write_section("weekly", weekly, doc_id, blocks)
-
     events = read_section("events", blocks)
     known = {e.get("activity_id") for e in events if e.get("activity_id")}
-    new_events = [e for e in _detect_events(acts)
-                  if e.get("activity_id") not in known]
+    by_week = {w.get("week_start"): w for w in weekly}
+
+    new_events, done = [], []
+    for ws in week_starts:
+        we = ws + dt.timedelta(days=6)
+        if we >= today:
+            print(f"Skipping {ws} to {we}: week not complete.")
+            continue
+        entry, acts = _week_summary(ws)
+        replaced = entry["week_start"] in by_week
+        by_week[entry["week_start"]] = entry
+        week_events = [e for e in _detect_events(acts)
+                       if e.get("activity_id") not in known]
+        for e in week_events:
+            known.add(e.get("activity_id"))
+        new_events.extend(week_events)
+        done.append(ws)
+        print(f"Rollup {'replaced' if replaced else 'added'} {ws} to {we}: "
+              f"{len(acts)} activities, {len(week_events)} new event(s).")
+
+    if not done:
+        print("Nothing to roll up.")
+        return 0
+
+    weekly = [by_week[k] for k in sorted(by_week)]
+    write_section("weekly", weekly, doc_id, blocks)
+
     if new_events:
         events.extend(new_events)
         write_section("events", events, doc_id, blocks)
 
-    print(f"Rollup complete for {week_start} to {week_end}: "
-          f"{len(acts)} activities, {len(new_events)} new event(s).")
+    print(f"Rollup complete: {len(done)} week(s) written, "
+          f"{len(weekly)} in the section, {len(new_events)} new event(s).")
+    return len(done)
 
+
+def run_rollup(week_start=None, weeks=1):
+    doc_id = craft_document_id()
+    blocks = []
+    _walk(craft_get_blocks(doc_id), blocks)
+
+    if ensure_structure(doc_id, blocks):
+        blocks = []
+        _walk(craft_get_blocks(doc_id), blocks)
+
+    today = today_mel()
+    if week_start is None:
+        starts = missing_week_starts(read_section("weekly", blocks), today)
+    else:
+        if week_start.weekday() != 0:
+            raise SystemExit(f"--week-start must be a Monday, got "
+                             f"{week_start} ({week_start.strftime('%A')})")
+        starts = [week_start + dt.timedelta(days=7 * i) for i in range(weeks)]
+
+    rollup_weeks(doc_id, blocks, starts, today)
     refresh_index(doc_id)
 
 
@@ -771,11 +844,19 @@ def run_rollup():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["sync", "rollup"], required=True)
+    parser.add_argument("--week-start", metavar="YYYY-MM-DD",
+                        help="rollup only: the Monday of the week to roll up "
+                             "(default: the week just gone)")
+    parser.add_argument("--weeks", type=int, default=1,
+                        help="rollup only: number of consecutive weeks from "
+                             "--week-start (default 1)")
     args = parser.parse_args()
     if args.mode == "sync":
         run_sync()
     else:
-        run_rollup()
+        ws = (dt.date.fromisoformat(args.week_start)
+              if args.week_start else None)
+        run_rollup(ws, max(1, args.weeks))
 
 
 if __name__ == "__main__":
