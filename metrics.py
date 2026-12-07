@@ -31,6 +31,7 @@ Environment:
 import os
 import re
 import json
+import time
 import argparse
 import datetime as dt
 from zoneinfo import ZoneInfo
@@ -77,11 +78,63 @@ def fetch_streams(activity_id):
     return streams
 
 
-# ---- Craft helpers (as coach.py) ----------------------------------------
+# ---- Craft helpers (as coach.py; keep in sync) ---------------------------
+# Retry on 429/5xx/timeouts with backoff; Retry-After honoured on a 429.
+# A retried POST whose first attempt had landed leaves a duplicate part
+# block with the same _updated stamp and _part; read_section reads it once
+# and the next write_section deletes it with the rest of the old section.
+
+CRAFT_RETRY_STATUSES = (429, 500, 502, 503, 504)
+CRAFT_ATTEMPTS = 5
+CRAFT_BACKOFF_S = 3            # 3, 6, 12, 24 s between attempts
+CRAFT_READ_TIMEOUT = 120
+CRAFT_WRITE_TIMEOUT = 60
+CRAFT_WRITE_PACE_S = 0.25      # gap between consecutive writes
+CRAFT_DELETE_BATCH = 50        # block ids per DELETE call
+
+
+def _retry_after(r, default):
+    try:
+        return max(default, float(r.headers.get("Retry-After", "")))
+    except ValueError:
+        return default
+
+
+def craft_request(method, path, params=None, json_body=None,
+                  timeout=CRAFT_READ_TIMEOUT, ok_statuses=()):
+    delay = CRAFT_BACKOFF_S
+    for attempt in range(1, CRAFT_ATTEMPTS + 1):
+        try:
+            r = requests.request(method, f"{CRAFT_API_BASE}{path}",
+                                 params=params or {}, json=json_body,
+                                 timeout=timeout)
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout) as e:
+            if attempt == CRAFT_ATTEMPTS:
+                raise
+            print(f"  craft {method} {path} -> {type(e).__name__}, "
+                  f"retry {attempt}/{CRAFT_ATTEMPTS - 1} in {delay}s")
+            time.sleep(delay)
+            delay *= 2
+            continue
+        if r.status_code in CRAFT_RETRY_STATUSES and attempt < CRAFT_ATTEMPTS:
+            wait = _retry_after(r, delay) if r.status_code == 429 else delay
+            print(f"  craft {method} {path} -> {r.status_code}, "
+                  f"retry {attempt}/{CRAFT_ATTEMPTS - 1} in {wait:.0f}s")
+            time.sleep(wait)
+            delay *= 2
+            continue
+        if r.status_code in ok_statuses:
+            return r
+        if not r.ok:
+            print(f"  craft {method} {path} -> {r.status_code}: "
+                  f"{r.text[:300]}")
+        r.raise_for_status()
+        return r
+
 
 def craft_document_id():
-    r = requests.get(f"{CRAFT_API_BASE}/documents", timeout=30)
-    r.raise_for_status()
+    r = craft_request("GET", "/documents")
     live = [d for d in r.json().get("items", []) if not d.get("isDeleted")]
     if not live:
         raise RuntimeError("No documents available on the Craft connection.")
@@ -89,28 +142,27 @@ def craft_document_id():
 
 
 def craft_get_blocks(block_id):
-    r = requests.get(f"{CRAFT_API_BASE}/blocks", params={"id": block_id},
-                     timeout=30)
-    r.raise_for_status()
-    return r.json()
+    return craft_request("GET", "/blocks", params={"id": block_id}).json()
 
 
 def craft_post(markdown, doc_id, position="end"):
-    r = requests.post(f"{CRAFT_API_BASE}/blocks",
-                      json={"markdown": markdown,
-                            "position": {"position": position,
-                                         "pageId": doc_id}}, timeout=60)
-    r.raise_for_status()
+    r = craft_request(
+        "POST", "/blocks",
+        json_body={"markdown": markdown,
+                   "position": {"position": position, "pageId": doc_id}},
+        timeout=CRAFT_WRITE_TIMEOUT,
+    )
+    time.sleep(CRAFT_WRITE_PACE_S)
     return r.json()
 
 
 def craft_delete(block_ids):
     ids = [x for x in block_ids if x]
-    if not ids:
-        return
-    r = requests.delete(f"{CRAFT_API_BASE}/blocks",
-                        json={"blockIds": ids}, timeout=60)
-    r.raise_for_status()
+    for i in range(0, len(ids), CRAFT_DELETE_BATCH):
+        craft_request("DELETE", "/blocks",
+                      json_body={"blockIds": ids[i:i + CRAFT_DELETE_BATCH]},
+                      timeout=CRAFT_WRITE_TIMEOUT, ok_statuses=(404,))
+        time.sleep(CRAFT_WRITE_PACE_S)
 
 
 def _walk(node, out):
@@ -139,10 +191,16 @@ def _extract_json(markdown):
 
 
 def read_section(section, blocks):
-    parts = []
+    # Identical part blocks (same _updated stamp and _part, left by a
+    # retried post whose first attempt had landed) are read once.
+    parts, seen = [], set()
     for b in blocks:
         d = _extract_json(b.get("markdown", ""))
         if d and d.get("_section") == section:
+            key = (d.get("_updated"), d.get("_part", 0))
+            if key in seen:
+                continue
+            seen.add(key)
             parts.append((d.get("_part", 0), d.get("items", []) or []))
     parts.sort(key=lambda x: x[0])
     out = []

@@ -5,9 +5,14 @@ on:
     - cron: '0 20 * * 0'      # 20:00 UTC Sunday = ~06:00 Melbourne Monday
   workflow_dispatch:
 
+concurrency:
+  group: craft-log             # shared with every other Training Log writer
+  cancel-in-progress: false
+
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

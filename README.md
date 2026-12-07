@@ -12,13 +12,14 @@ Claude skills, which read the Training Log through the `log_index` block.
 
 | Script | Workflow | Trigger | Writes |
 | --- | --- | --- | --- |
-| `coach.py --mode sync` | Sync Training Data | `workflow_dispatch`, hit by cron-job.org (30 min) | `detail_activity`, `detail_wellness`, `detail_laps` |
+| `coach.py --mode sync` | Sync Training Data | `workflow_dispatch`, hit by cron-job.org (15 min) | `detail_activity`, `detail_wellness`, `detail_laps` |
 | `coach.py --mode rollup` | Weekly Rollup | cron 20:00 UTC Sunday (Monday morning Melbourne) and manual | `weekly`, `events` |
 | `metrics.py` | Stream metrics | `workflow_dispatch`, hit by cron-job.org | `detail_metrics` |
-| `hevy_sync.py --mode pull` | Hevy Sync | `workflow_dispatch`, hit by cron-job.org (30 min) | `detail_gym` |
+| `hevy_sync.py --mode pull` | Hevy Sync | `workflow_dispatch`, hit by cron-job.org (15 min) | `detail_gym` |
 | `hevy_sync.py --mode push` | Hevy Sync | manual, once per block | Hevy routines |
 | `scripts/push_workouts.py` | Push planned workouts to intervals.icu | `workflow_dispatch`, hit by cron-job.org (hourly) and manual | Intervals.icu planned workouts |
 | `scripts/cleanup_workouts.py` | Cleanup intervals.icu planned workouts | manual, dry run by default | deletes owned Intervals.icu workouts |
+| `scripts/purge_log.py` | Purge Training Log debris | manual, dry run by default | deletes duplicate and stale managed blocks |
 | `seed_pbs.py` | Seed PBs | manual, one-time | `pb_seed` |
 
 Every workflow can be run from the Actions tab. The ones marked cron-job.org
@@ -26,6 +27,14 @@ have no `schedule:` of their own; cron-job.org POSTs to the workflow
 dispatch endpoint, for example with body
 `{"ref":"main","inputs":{"mode":"pull"}}` for the Hevy pull. The intervals
 quoted are the intended cadence; the actual schedule lives in cron-job.org.
+
+Every workflow that touches the Training Log (sync, rollup, metrics, Hevy
+Sync, purge) shares the `craft-log` concurrency group, so only one of them
+runs at a time and a slow run is never overlapped by the next trigger.
+GitHub keeps at most one run queued per group and drops older queued runs.
+Each job also carries a `timeout-minutes` well above its normal duration
+(sync and Hevy about 30 s, metrics about 30 s, up to a few minutes on a
+backfill).
 
 ## Required secrets
 Set under Settings -> Secrets and variables -> Actions:
@@ -72,8 +81,34 @@ Sections are rewritten post-then-delete: the new part-blocks are posted
 first and the old ids deleted afterwards. A failed post leaves the previous
 blocks intact (this matters for the append-only `weekly` and `events`
 sections). A failed delete leaves old and new parts side by side until the
-next write, which captures and removes both. Writes are not retried, so a
-retry after a gateway error cannot duplicate blocks.
+next write, which captures and removes both. Deletes go in batches of 50
+ids.
+
+Every Craft call in `coach.py` and `metrics.py` is retried up to five times
+on 429, 5xx, timeouts and connection errors, with backoff of 3, 6, 12 and
+24 s (or Craft's `Retry-After` on a 429), and consecutive writes are paced
+250 ms apart. A retried post whose first attempt had in fact landed leaves
+a duplicate part block with the same `_updated` stamp and `_part`;
+`read_section` reads such a pair once, and the next write of the section
+deletes both. `hevy_sync.py` retries reads the same way but writes only on
+a 429, which never lands.
+
+`detail_laps` reuses stored rows rather than refetching, so it is the one
+section that could feed its own debris back into the next write. The sync
+therefore keys stored laps by `(aid, n)`, drops duplicates, and rewrites the
+section whenever it found duplicates or more part blocks than the content
+needs. The sync also warns when the document holds more than 1,500 managed
+blocks (a healthy Log has a few hundred).
+
+### Repairing a bloated Log (`scripts/purge_log.py`)
+If writes start failing with 429 and the sync warns about the block count,
+run the "Purge Training Log debris" workflow. With `dry_run` on (the
+default) it reports, per section, how many blocks would be kept and
+deleted. With `dry_run` off it deletes every `detail_laps` block (the next
+sync refetches laps from Intervals.icu), keeps one complete write for each
+of `detail_activity`, `detail_wellness`, `detail_gym`, `detail_metrics` and
+`log_index`, and never touches `events`, `records`, `weekly`,
+`athlete_constants` or `pb_seed`. Run Sync Training Data afterwards.
 
 ### Timezone
 All scripts use `zoneinfo.ZoneInfo("Australia/Melbourne")`, so "today",

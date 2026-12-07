@@ -1,0 +1,37 @@
+name: Purge Training Log debris
+
+# One-off repair, dry run by default: removes duplicate and stale managed
+# blocks that interrupted writes left behind in the Training Log. See
+# scripts/purge_log.py for exactly what is kept and what goes.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (report what would be deleted, delete nothing)"
+        type: boolean
+        default: true
+      drop_laps:
+        description: "Delete every detail_laps block (the next sync refetches laps)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: craft-log             # never run alongside a sync
+  cancel-in-progress: false
+
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Purge debris
+        env:
+          CRAFT_API_BASE: ${{ secrets.CRAFT_API_BASE }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          DROP_LAPS: ${{ inputs.drop_laps && '1' || '0' }}
+        run: python scripts/purge_log.py

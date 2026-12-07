@@ -247,18 +247,20 @@ def craft_get(path, params=None, attempts=4):
 
     Craft's connect gateway throws occasional 502s; a single one should not
     kill a cron run. GETs are idempotent so retrying is safe. Backoff is
-    2s, 4s, 8s (max ~14s added). POST/DELETE are deliberately NOT retried:
-    with the delete-then-repost section mechanism, retrying a write that
-    actually landed before the gateway error would duplicate blocks.
+    2s, 4s, 8s (max ~14s added). POST/DELETE are retried only on a 429,
+    which never lands: with the post-then-delete section mechanism,
+    retrying a write that actually landed before a gateway error would
+    duplicate blocks.
     """
     delay = 2
     for attempt in range(attempts):
         try:
             r = requests.get(f"{CRAFT_API_BASE}{path}", params=params or {},
-                             timeout=30)
+                             timeout=120)
             if r.status_code in CRAFT_RETRY_STATUSES and attempt < attempts - 1:
-                print(f"GET {path} -> {r.status_code}, retrying in {delay}s")
-                time.sleep(delay)
+                wait = _retry_after(r, delay) if r.status_code == 429 else delay
+                print(f"GET {path} -> {r.status_code}, retrying in {wait:.0f}s")
+                time.sleep(wait)
                 delay *= 2
                 continue
             r.raise_for_status()
@@ -271,6 +273,34 @@ def craft_get(path, params=None, attempts=4):
                 delay *= 2
                 continue
             raise
+
+
+def _retry_after(r, default):
+    """Seconds to wait after a 429: the Retry-After header if usable."""
+    try:
+        return max(default, float(r.headers.get("Retry-After", "")))
+    except ValueError:
+        return default
+
+
+def _craft_write(method, body, attempts=4):
+    """POST/DELETE with retry on 429 only (a rejected write never landed).
+    Backoff 3s, 6s, 12s, or Retry-After when Craft sends one."""
+    delay = 3
+    for attempt in range(attempts):
+        r = requests.request(method, f"{CRAFT_API_BASE}/blocks", json=body,
+                             timeout=60)
+        if r.status_code == 429 and attempt < attempts - 1:
+            wait = _retry_after(r, delay)
+            print(f"{method} /blocks -> 429, retrying in {wait:.0f}s")
+            time.sleep(wait)
+            delay *= 2
+            continue
+        if not r.ok:
+            print(f"{method} /blocks -> {r.status_code}: {r.text[:300]}")
+        r.raise_for_status()
+        time.sleep(0.25)        # pace consecutive writes
+        return r
 
 
 def craft_document_id():
@@ -287,21 +317,16 @@ def craft_get_blocks(block_id):
 
 
 def craft_post(markdown, doc_id, position="end"):
-    r = requests.post(f"{CRAFT_API_BASE}/blocks",
-                      json={"markdown": markdown,
-                            "position": {"position": position, "pageId": doc_id}},
-                      timeout=60)
-    r.raise_for_status()
+    r = _craft_write("POST", {"markdown": markdown,
+                              "position": {"position": position,
+                                           "pageId": doc_id}})
     return r.json()
 
 
-def craft_delete(block_ids):
+def craft_delete(block_ids, batch=50):
     ids = [x for x in block_ids if x]
-    if not ids:
-        return
-    r = requests.delete(f"{CRAFT_API_BASE}/blocks",
-                        json={"blockIds": ids}, timeout=60)
-    r.raise_for_status()
+    for i in range(0, len(ids), batch):
+        _craft_write("DELETE", {"blockIds": ids[i:i + batch]})
 
 
 def _walk(node, out):

@@ -8,9 +8,14 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: craft-log             # shared with every other Training Log writer
+  cancel-in-progress: false
+
 jobs:
   metrics:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
