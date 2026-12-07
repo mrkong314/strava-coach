@@ -4,6 +4,15 @@ on:
   schedule:
     - cron: '0 20 * * 0'      # 20:00 UTC Sunday = ~06:00 Melbourne Monday
   workflow_dispatch:
+    inputs:
+      week_start:
+        description: "Monday (YYYY-MM-DD) of the first week to roll up; blank = the week just gone"
+        required: false
+        default: ""
+      weeks:
+        description: "Number of consecutive weeks from week_start (backfill)"
+        required: false
+        default: "1"
 
 concurrency:
   group: craft-log             # shared with every other Training Log writer
@@ -19,8 +28,14 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
-      - run: python coach.py --mode rollup
+      - name: Roll up
         env:
           INTERVALS_ATHLETE_ID: ${{ secrets.INTERVALS_ATHLETE_ID }}
           INTERVALS_API_KEY:    ${{ secrets.INTERVALS_API_KEY }}
           CRAFT_API_BASE:       ${{ secrets.CRAFT_API_BASE }}
+          WEEK_START: ${{ github.event.inputs.week_start }}
+          WEEKS: ${{ github.event.inputs.weeks || '1' }}
+        run: |
+          args="--mode rollup --weeks ${WEEKS}"
+          if [ -n "${WEEK_START}" ]; then args="${args} --week-start ${WEEK_START}"; fi
+          python coach.py ${args}
