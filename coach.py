@@ -6,7 +6,7 @@ Pure data sync. No LLM in the pipeline; all analysis happens in chat.
 
 Modes:
   sync     Refresh the detail data (last 90 days of activities + wellness).
-           Run every 30 min. On first run, if the Training Log has no managed
+           Run every 15 min. On first run, if the Training Log has no managed
            blocks, it seeds Events and Records from history_seed.json.
   rollup   Append last week's summary, plus any new events detected that week.
            Run weekly on Monday.
@@ -45,6 +45,7 @@ Environment variables (GitHub Actions secrets):
 import os
 import re
 import json
+import time
 import argparse
 import hashlib
 import datetime as dt
@@ -80,6 +81,24 @@ LAP_MIN_MINUTES = 20
 # Sanity cap on laps stored per activity. Real interval sessions are well
 # under this; only an ultra-long auto-lapped activity would ever hit it.
 MAX_LAPS = 120
+
+# Craft's connect gateway returns occasional 502s and, under load, 429s.
+# Every call is retried with exponential backoff (Retry-After honoured on a
+# 429). Writes are retried too: a retried POST whose first attempt had in
+# fact landed leaves a duplicate part block carrying the same _updated stamp
+# and _part, which read_section reads once and the next write_section
+# deletes along with the rest of the old section.
+CRAFT_RETRY_STATUSES = (429, 500, 502, 503, 504)
+CRAFT_ATTEMPTS = 5
+CRAFT_BACKOFF_S = 3            # 3, 6, 12, 24 s between attempts
+CRAFT_READ_TIMEOUT = 120
+CRAFT_WRITE_TIMEOUT = 60
+CRAFT_WRITE_PACE_S = 0.25      # gap between consecutive writes
+CRAFT_DELETE_BATCH = 50        # block ids per DELETE call
+# A healthy Log holds a few hundred managed blocks. Above this the sync
+# still runs, but says so loudly: it is the early warning for the kind of
+# runaway growth that stalled the pipeline in December 2026.
+MANAGED_BLOCK_WARN = 1500
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEED_FILE = os.path.join(HERE, "history_seed.json")
@@ -236,9 +255,51 @@ def trim_lap(iv, n, aid):
 # Craft
 # --------------------------------------------------------------------------
 
+def _retry_after(r, default):
+    """Seconds to wait after a 429: the Retry-After header if usable."""
+    try:
+        return max(default, float(r.headers.get("Retry-After", "")))
+    except ValueError:
+        return default
+
+
+def craft_request(method, path, params=None, json_body=None,
+                  timeout=CRAFT_READ_TIMEOUT, ok_statuses=()):
+    """One Craft API call with retry on 429/5xx, timeouts and connection
+    errors. ok_statuses are accepted as success without raising."""
+    delay = CRAFT_BACKOFF_S
+    for attempt in range(1, CRAFT_ATTEMPTS + 1):
+        try:
+            r = requests.request(method, f"{CRAFT_API_BASE}{path}",
+                                 params=params or {}, json=json_body,
+                                 timeout=timeout)
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout) as e:
+            if attempt == CRAFT_ATTEMPTS:
+                raise
+            print(f"  craft {method} {path} -> {type(e).__name__}, "
+                  f"retry {attempt}/{CRAFT_ATTEMPTS - 1} in {delay}s")
+            time.sleep(delay)
+            delay *= 2
+            continue
+        if r.status_code in CRAFT_RETRY_STATUSES and attempt < CRAFT_ATTEMPTS:
+            wait = _retry_after(r, delay) if r.status_code == 429 else delay
+            print(f"  craft {method} {path} -> {r.status_code}, "
+                  f"retry {attempt}/{CRAFT_ATTEMPTS - 1} in {wait:.0f}s")
+            time.sleep(wait)
+            delay *= 2
+            continue
+        if r.status_code in ok_statuses:
+            return r
+        if not r.ok:
+            print(f"  craft {method} {path} -> {r.status_code}: "
+                  f"{r.text[:300]}")
+        r.raise_for_status()
+        return r
+
+
 def craft_document_id():
-    r = requests.get(f"{CRAFT_API_BASE}/documents", timeout=30)
-    r.raise_for_status()
+    r = craft_request("GET", "/documents")
     live = [d for d in r.json().get("items", []) if not d.get("isDeleted")]
     if not live:
         raise RuntimeError("No documents available on the Craft connection.")
@@ -246,30 +307,29 @@ def craft_document_id():
 
 
 def craft_get_blocks(block_id):
-    r = requests.get(f"{CRAFT_API_BASE}/blocks", params={"id": block_id},
-                     timeout=30)
-    r.raise_for_status()
-    return r.json()
+    return craft_request("GET", "/blocks", params={"id": block_id}).json()
 
 
 def craft_post(markdown, doc_id, position="end"):
-    r = requests.post(
-        f"{CRAFT_API_BASE}/blocks",
-        json={"markdown": markdown,
-              "position": {"position": position, "pageId": doc_id}},
-        timeout=60,
+    r = craft_request(
+        "POST", "/blocks",
+        json_body={"markdown": markdown,
+                   "position": {"position": position, "pageId": doc_id}},
+        timeout=CRAFT_WRITE_TIMEOUT,
     )
-    r.raise_for_status()
+    time.sleep(CRAFT_WRITE_PACE_S)
     return r.json()
 
 
 def craft_delete(block_ids):
+    """Delete blocks in batches. A 404 (ids already gone, e.g. a retried
+    delete whose first attempt had landed) counts as done."""
     ids = [x for x in block_ids if x]
-    if not ids:
-        return
-    r = requests.delete(f"{CRAFT_API_BASE}/blocks",
-                        json={"blockIds": ids}, timeout=60)
-    r.raise_for_status()
+    for i in range(0, len(ids), CRAFT_DELETE_BATCH):
+        craft_request("DELETE", "/blocks",
+                      json_body={"blockIds": ids[i:i + CRAFT_DELETE_BATCH]},
+                      timeout=CRAFT_WRITE_TIMEOUT, ok_statuses=(404,))
+        time.sleep(CRAFT_WRITE_PACE_S)
 
 
 def _walk(node, out):
@@ -304,12 +364,25 @@ def has_managed(blocks):
                for b in blocks)
 
 
+def section_block_count(section, blocks):
+    return sum(1 for b in blocks
+               if (_extract_json(b.get("markdown", "")) or {})
+               .get("_section") == section)
+
+
 def read_section(section, blocks):
-    """Collect every item of a section across its sub-blocks, in order."""
-    parts = []
+    """Collect every item of a section across its sub-blocks, in order.
+
+    Identical part blocks (same _updated stamp and _part, left by a retried
+    post whose first attempt had landed) are read once."""
+    parts, seen = [], set()
     for b in blocks:
         d = _extract_json(b.get("markdown", ""))
         if d and d.get("_section") == section:
+            key = (d.get("_updated"), d.get("_part", 0))
+            if key in seen:
+                continue
+            seen.add(key)
             parts.append((d.get("_part", 0), d.get("items", []) or []))
     parts.sort(key=lambda x: x[0])
     out = []
@@ -499,6 +572,13 @@ def run_sync():
         blocks = []
         _walk(craft_get_blocks(doc_id), blocks)
 
+    managed = sum(1 for b in blocks
+                  if (_extract_json(b.get("markdown", "")) or {})
+                  .get("_section"))
+    if managed > MANAGED_BLOCK_WARN:
+        print(f"WARNING: Log holds {managed} managed blocks "
+              f"(expected a few hundred). Run scripts/purge_log.py.")
+
     today = today_mel()
     oldest = today - dt.timedelta(days=DETAIL_DAYS)
 
@@ -511,9 +591,18 @@ def run_sync():
 
     # Laps: static once an activity is complete, so fetch each activity once
     # and reuse it thereafter. Steady-state syncs fetch nothing.
-    stored = {}
+    # Stored rows are keyed by (aid, n): duplicates left behind by an
+    # interrupted earlier write are dropped here and the section rewritten,
+    # so the Log heals itself instead of growing.
+    stored, seen, dupes = {}, set(), 0
     for r in read_section("detail_laps", blocks):
+        key = (r.get("aid"), r.get("n"))
+        if key in seen:
+            dupes += 1
+            continue
+        seen.add(key)
         stored.setdefault(r.get("aid"), []).append(r)
+    laps_blocks = section_block_count("detail_laps", blocks)
 
     laps_out, fetched = [], 0
     for a in activities:
@@ -532,9 +621,18 @@ def run_sync():
                         for i, iv in enumerate(ivs[:MAX_LAPS]))
         fetched += 1
 
-    # Only rewrite detail_laps when its set of activities actually changed
-    # (new activity fetched, or an old one aged out of the window).
-    if {r["aid"] for r in laps_out} != set(stored):
+    # Rewrite detail_laps when its set of activities changed (new activity
+    # fetched, or an old one aged out of the window), or when the stored
+    # section is not clean: duplicate rows, or more part blocks than the
+    # content needs (debris from an interrupted write).
+    expected_blocks = len(_chunk_items(laps_out))
+    stale_blocks = laps_blocks > expected_blocks
+    if dupes:
+        print(f"  detail_laps: dropping {dupes} duplicate lap rows")
+    if stale_blocks:
+        print(f"  detail_laps: {laps_blocks} part blocks stored, "
+              f"{expected_blocks} needed; rewriting")
+    if {r["aid"] for r in laps_out} != set(stored) or dupes or stale_blocks:
         write_section("detail_laps", laps_out, doc_id, blocks)
 
     print(f"Sync complete: {len(activities)} activities, "

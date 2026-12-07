@@ -2,10 +2,19 @@ name: Sync Training Data
 
 on:
   workflow_dispatch:           # allows manual runs from the Actions tab
+                               # (hit by cron-job.org every 15 min)
+
+# Every job that reads or writes the Training Log shares this lock, so two
+# writers never run against Craft at once. GitHub keeps one run queued per
+# group and drops older queued runs, so a backlog cannot build up either.
+concurrency:
+  group: craft-log
+  cancel-in-progress: false
 
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
