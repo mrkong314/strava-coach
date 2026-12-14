@@ -167,8 +167,9 @@ summed from step lines (`- 8m 95%`, with `3x` repeat headers).
 Swim descriptions are plain workout text, so the same description can be
 pasted into FORM Script on the goggles: `Pool length: 25 m`, section
 headings (`Warm up`, `Drills`, `Main set`, `Cool down`) and one set per line
-as `4 x 200 m freestyle smooth, 20 seconds rest between each`, with the rest
-between sets on its own line as `Rest 20 seconds`. The push translates that text to
+as `4 x 200 m freestyle easy on 20s rest` (FORM's own rest wording; the
+older `, 20 seconds rest between each` and own-line `Rest 20 seconds` forms
+are still read). The push translates that text to
 Intervals.icu steps (repeats unrolled, distances in `mtr`, rests as timed
 steps) and names the workout from the calendar title minus its trailing
 bracketed tags when there is no `Name:` line. A swim already written in step

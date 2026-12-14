@@ -345,7 +345,7 @@ _SWIM_POOL_RE = re.compile(r'^pool(?:\s+length)?\s*:\s*(\d+)\s*m\b', re.IGNORECA
 _SWIM_SECS = r'(\d+)\s*(?:seconds?|secs?|s)\b'
 _SWIM_SET_RE = re.compile(
     r'^(?:(\d+)\s*x\s*)?(\d+)\s*m\b\s*(.*?)'
-    r'(?:,\s*(?:rest\s+' + _SWIM_SECS + r'|' + _SWIM_SECS + r'\s+rest)'
+    r'(?:(?:,|\s+on)\s*(?:rest\s+' + _SWIM_SECS + r'|' + _SWIM_SECS + r'\s+rest)'
     r'(\s+between(?:\s+each)?|\s+after(?:\s+each)?)?)?\s*$', re.IGNORECASE)
 # a rest on its own line, between sets: "Rest 20 seconds"
 _SWIM_REST_RE = re.compile(r'^rest\s*:?\s*' + _SWIM_SECS + r'\s*$', re.IGNORECASE)
@@ -367,6 +367,9 @@ def swim_text_to_steps(description: str) -> str:
 
       Pool length: 25 m            ->  pool length: 25m
       Warm up                      ->  Warmup
+      4 x 200 m freestyle easy on 20s rest
+                                   ->  four swims, a rest after each
+                                       (FORM's own wording; the format in use)
       300 m freestyle easy         ->  - Freestyle easy 300mtr
       Rest 20 seconds              ->  - 20s Rest
       4 x 200 m freestyle smooth, 20 seconds rest between each

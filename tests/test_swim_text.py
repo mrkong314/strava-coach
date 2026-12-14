@@ -41,6 +41,21 @@ Rest 20 seconds
 Cool down
 200 m freestyle easy"""
 
+TEXT3 = """Pool length: 25 m
+
+Warm up
+1 x 300 m freestyle easy on 20s rest
+
+Drills
+2 x 50 m catch-up drill easy on 15s rest
+2 x 50 m fingertip drag drill easy on 15s rest
+
+Main set
+4 x 200 m freestyle easy on 20s rest
+
+Cool down
+1 x 200 m freestyle easy"""
+
 STEPS = """pool length: 25m
 
 Warmup
@@ -89,6 +104,12 @@ class SwimText(unittest.TestCase):
     def test_stray_digit_line_reported(self):
         with self.assertRaises(pw.SwimTextError):
             pw.swim_text_to_steps(TEXT2.replace("Rest 20 seconds", "Rest 20"))
+
+    def test_form_wording(self):
+        want = (STEPS.replace("Catch-up drill", "Catch-up drill easy")
+                .replace("Fingertip drag drill", "Fingertip drag drill easy")
+                .replace("Freestyle smooth", "Freestyle easy"))
+        self.assertEqual(pw.swim_text_to_steps(TEXT3), want)
 
     def test_payload(self):
         ev = event("Swim - Technique 40min (no gear) [FORM saved 14 Dec]", TEXT)
