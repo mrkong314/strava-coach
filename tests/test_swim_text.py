@@ -22,6 +22,25 @@ Main set
 Cool down
 200 m freestyle easy"""
 
+TEXT2 = """Pool length: 25 m
+
+Warm up
+300 m freestyle easy
+Rest 20 seconds
+
+Drills
+2 x 50 m catch-up drill, 15 seconds rest between each
+Rest 15 seconds
+2 x 50 m fingertip drag drill, 15 seconds rest between each
+Rest 15 seconds
+
+Main set
+4 x 200 m freestyle smooth, 20 seconds rest between each
+Rest 20 seconds
+
+Cool down
+200 m freestyle easy"""
+
 STEPS = """pool length: 25m
 
 Warmup
@@ -63,6 +82,13 @@ class SwimText(unittest.TestCase):
 
     def test_translates(self):
         self.assertEqual(pw.swim_text_to_steps(TEXT), STEPS)
+
+    def test_explicit_rests(self):
+        self.assertEqual(pw.swim_text_to_steps(TEXT2), STEPS)
+
+    def test_stray_digit_line_reported(self):
+        with self.assertRaises(pw.SwimTextError):
+            pw.swim_text_to_steps(TEXT2.replace("Rest 20 seconds", "Rest 20"))
 
     def test_payload(self):
         ev = event("Swim - Technique 40min (no gear) [FORM saved 14 Dec]", TEXT)

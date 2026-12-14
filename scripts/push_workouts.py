@@ -342,9 +342,13 @@ _SWIM_HEADERS = {
     "warm down": "Cooldown", "warm-down": "Cooldown",
 }
 _SWIM_POOL_RE = re.compile(r'^pool(?:\s+length)?\s*:\s*(\d+)\s*m\b', re.IGNORECASE)
+_SWIM_SECS = r'(\d+)\s*(?:seconds?|secs?|s)\b'
 _SWIM_SET_RE = re.compile(
     r'^(?:(\d+)\s*x\s*)?(\d+)\s*m\b\s*(.*?)'
-    r'(?:,\s*(\d+)\s*s(?:ec)?\s+rest)?\s*$', re.IGNORECASE)
+    r'(?:,\s*(?:rest\s+' + _SWIM_SECS + r'|' + _SWIM_SECS + r'\s+rest)'
+    r'(\s+between(?:\s+each)?|\s+after(?:\s+each)?)?)?\s*$', re.IGNORECASE)
+# a rest on its own line, between sets: "Rest 20 seconds"
+_SWIM_REST_RE = re.compile(r'^rest\s*:?\s*' + _SWIM_SECS + r'\s*$', re.IGNORECASE)
 
 
 class SwimTextError(ValueError):
@@ -363,8 +367,12 @@ def swim_text_to_steps(description: str) -> str:
 
       Pool length: 25 m            ->  pool length: 25m
       Warm up                      ->  Warmup
-      300 m freestyle easy, 20 s rest  ->  - Freestyle easy 300mtr / - 20s Rest
-      4 x 200 m freestyle smooth, 20 s rest  ->  the pair above, four times
+      300 m freestyle easy         ->  - Freestyle easy 300mtr
+      Rest 20 seconds              ->  - 20s Rest
+      4 x 200 m freestyle smooth, 20 seconds rest between each
+                                   ->  four swims with three rests between
+      4 x 200 m freestyle smooth, 20 s rest
+                                   ->  four swims, a rest after each
 
     Repeats are unrolled (the push never relies on 'Nx' lines) and distances
     are written in 'mtr' (a bare 'm' is minutes to intervals.icu). A line that
@@ -384,7 +392,13 @@ def swim_text_to_steps(description: str) -> str:
         if pool:
             out.append(f"pool length: {pool.group(1)}m")
             continue
+        rest_line = _SWIM_REST_RE.match(line)
+        if rest_line:
+            out.append(f"- {int(rest_line.group(1))}s Rest")
+            continue
         if not line[0].isdigit():
+            if re.search(r'\d', line):
+                raise SwimTextError(f"unrecognised swim line: {line!r}")
             out.append(_SWIM_HEADERS.get(line.rstrip(":").lower(), line.rstrip(":")))
             continue
         m = _SWIM_SET_RE.match(line)
@@ -396,10 +410,11 @@ def swim_text_to_steps(description: str) -> str:
         if re.search(r'\d', label):
             raise SwimTextError(f"digits in swim set description: {line!r}")
         label = label[0].upper() + label[1:]
-        rest = m.group(4)
-        for _ in range(reps):
+        rest = m.group(4) or m.group(5)
+        between = (m.group(6) or "").strip().lower().startswith("between")
+        for i in range(reps):
             out.append(f"- {label} {dist}mtr")
-            if rest:
+            if rest and not (between and i == reps - 1):
                 out.append(f"- {int(rest)}s Rest")
     while out and out[-1] == "":
         out.pop()
