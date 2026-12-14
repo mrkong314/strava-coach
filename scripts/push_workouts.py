@@ -26,6 +26,8 @@ prefix, so it never disturbs workouts created by hand or by other tools.
 
 Source of truth is the calendar. The calendar's planned-event descriptions hold
 the intervals.icu workout text (endurance) or the gym exercise list (strength);
+swim descriptions are plain workout text (paste-ready for FORM Script) and are
+translated to intervals.icu steps here (see swim_text_to_steps);
 past/reconciled events use a different prose format and are skipped by the
 format gate.
 
@@ -191,7 +193,7 @@ def looks_like_endurance_steps(description: str) -> bool:
     lines = [l.strip().lower() for l in description.strip().splitlines() if l.strip()]
     # Swim workouts open with a "pool length: 25m" setting line before the
     # first step header; skip it so the header beneath is what gets checked.
-    if lines and lines[0].startswith("pool length"):
+    if lines and lines[0].startswith(("pool length", "pool:")):
         lines = lines[1:]
     first_line = lines[0] if lines else ""
     if first_line in ENDURANCE_HEADERS:
@@ -328,16 +330,110 @@ def infer_moving_time_secs(description: str, wtype: str) -> Optional[int]:
     return secs if secs > 0 else None
 
 
+# --------------------------------------------------------------------------- swim text
+
+# Swim events are written as plain workout text so the same description can be
+# pasted into FORM Script (the goggles' text importer). intervals.icu needs
+# step syntax, so the text is translated here before the push.
+_SWIM_HEADERS = {
+    "warm up": "Warmup", "warm-up": "Warmup", "warmup": "Warmup",
+    "main set": "Main", "main": "Main",
+    "cool down": "Cooldown", "cool-down": "Cooldown", "cooldown": "Cooldown",
+    "warm down": "Cooldown", "warm-down": "Cooldown",
+}
+_SWIM_POOL_RE = re.compile(r'^pool(?:\s+length)?\s*:\s*(\d+)\s*m\b', re.IGNORECASE)
+_SWIM_SET_RE = re.compile(
+    r'^(?:(\d+)\s*x\s*)?(\d+)\s*m\b\s*(.*?)'
+    r'(?:,\s*(\d+)\s*s(?:ec)?\s+rest)?\s*$', re.IGNORECASE)
+
+
+class SwimTextError(ValueError):
+    pass
+
+
+def is_swim_text(description: str) -> bool:
+    """True for a plain-text swim (no '- ' step lines), False when the
+    description is already intervals.icu step syntax."""
+    lines = [l.strip() for l in (description or "").splitlines() if l.strip()]
+    return bool(lines) and not any(l.startswith("-") for l in lines)
+
+
+def swim_text_to_steps(description: str) -> str:
+    """Translate plain swim text into intervals.icu step syntax.
+
+      Pool length: 25 m            ->  pool length: 25m
+      Warm up                      ->  Warmup
+      300 m freestyle easy, 20 s rest  ->  - Freestyle easy 300mtr / - 20s Rest
+      4 x 200 m freestyle smooth, 20 s rest  ->  the pair above, four times
+
+    Repeats are unrolled (the push never relies on 'Nx' lines) and distances
+    are written in 'mtr' (a bare 'm' is minutes to intervals.icu). A line that
+    starts with a digit but is not a recognisable set raises SwimTextError so
+    a malformed swim is reported instead of being pushed without steps."""
+    out = []
+    for raw in (description or "").splitlines():
+        line = raw.strip()
+        if not line:
+            if out and out[-1] != "":
+                out.append("")
+            continue
+        if re.match(r'^name\s*:', line, re.IGNORECASE):
+            out.append(line)
+            continue
+        pool = _SWIM_POOL_RE.match(line)
+        if pool:
+            out.append(f"pool length: {pool.group(1)}m")
+            continue
+        if not line[0].isdigit():
+            out.append(_SWIM_HEADERS.get(line.rstrip(":").lower(), line.rstrip(":")))
+            continue
+        m = _SWIM_SET_RE.match(line)
+        if not m:
+            raise SwimTextError(f"unrecognised swim set line: {line!r}")
+        reps = int(m.group(1) or 1)
+        dist = int(m.group(2))
+        label = m.group(3).strip(" ,") or "Swim"
+        if re.search(r'\d', label):
+            raise SwimTextError(f"digits in swim set description: {line!r}")
+        label = label[0].upper() + label[1:]
+        rest = m.group(4)
+        for _ in range(reps):
+            out.append(f"- {label} {dist}mtr")
+            if rest:
+                out.append(f"- {int(rest)}s Rest")
+    while out and out[-1] == "":
+        out.pop()
+    return "\n".join(out)
+
+
+def swim_name_from_summary(summary: str) -> str:
+    """Calendar title without its trailing bracketed tags: gear in (...) and
+    the FORM marker in [...] stay on the calendar only."""
+    name = re.sub(r'(\s*[\(\[][^\)\]]*[\)\]])+\s*$', '', summary or "").strip()
+    return name or summary
+
+
+SWIM_TEXT_ERRORS = []      # (date, summary, message) for swims that failed to translate
+
+
 def build_payload(ev) -> dict:
     summary = ev.get("summary", "") or "Workout"
     description = (ev.get("description", "") or "").strip()
     d = event_date(ev)
     wtype = infer_type(summary, description)
+    name = name_from_description(description)
+    if wtype == TYPE_SWIM and is_swim_text(description):
+        name = name or swim_name_from_summary(summary)
+        try:
+            description = swim_text_to_steps(description)
+        except SwimTextError as e:
+            # push the text as written (no steps) and fail the run at the end
+            SWIM_TEXT_ERRORS.append((d, summary, str(e)))
     payload = {
         "category": "WORKOUT",
         "start_date_local": f"{d.isoformat()}T00:00:00",
         "type": wtype,
-        "name": name_from_description(description) or summary,
+        "name": name or summary,
         "description": description,
         "external_id": external_id_for(ev),
     }
@@ -531,6 +627,11 @@ def main() -> int:
 
     log(f"[push] done: created={created} updated={updated} "
         f"skipped={skipped} deleted={deleted} kept_paired={kept}")
+    if SWIM_TEXT_ERRORS:
+        for d, summary, msg in SWIM_TEXT_ERRORS:
+            print(f"ERROR: swim {d} '{summary}' pushed WITHOUT steps: {msg}",
+                  file=sys.stderr)
+        return 1
     return 0
 
 
