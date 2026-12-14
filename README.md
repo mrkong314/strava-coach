@@ -163,6 +163,17 @@ Google event id>`, so the script only ever creates, updates, dedupes or
 deletes events it owns. Workout type comes from the first discipline word in
 the description's `Name:` line, then the calendar summary. Duration is
 summed from step lines (`- 8m 95%`, with `3x` repeat headers).
+
+Swim descriptions are plain workout text, so the same description can be
+pasted into FORM Script on the goggles: `Pool length: 25 m`, section
+headings (`Warm up`, `Drills`, `Main set`, `Cool down`) and one set per line
+as `4 x 200 m freestyle smooth, 20 seconds rest between each`, with the rest
+between sets on its own line as `Rest 20 seconds`. The push translates that text to
+Intervals.icu steps (repeats unrolled, distances in `mtr`, rests as timed
+steps) and names the workout from the calendar title minus its trailing
+bracketed tags when there is no `Name:` line. A swim already written in step
+syntax (`- ` lines) is sent unchanged. A set line that cannot be read is
+pushed as written and the run exits 1 with an `ERROR:` line naming the swim.
 `DRY_RUN=1` logs without writing.
 
 `scripts/cleanup_workouts.py` deletes every owned workout in a forward
