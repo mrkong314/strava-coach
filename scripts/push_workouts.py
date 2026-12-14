@@ -188,7 +188,12 @@ def is_gym(summary: str, description: str) -> bool:
 
 
 def looks_like_endurance_steps(description: str) -> bool:
-    first_line = description.strip().splitlines()[0].strip().lower() if description.strip() else ""
+    lines = [l.strip().lower() for l in description.strip().splitlines() if l.strip()]
+    # Swim workouts open with a "pool length: 25m" setting line before the
+    # first step header; skip it so the header beneath is what gets checked.
+    if lines and lines[0].startswith("pool length"):
+        lines = lines[1:]
+    first_line = lines[0] if lines else ""
     if first_line in ENDURANCE_HEADERS:
         return True
     # also accept "<word> ..." where the first word is a header (e.g. "Ride")
